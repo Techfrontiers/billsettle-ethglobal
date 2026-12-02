@@ -99,10 +99,12 @@ Work in this order. Each step ends with its tests passing before the next starts
 
 | File | Action |
 | --- | --- |
-| `src/policy/config.js` | CREATE — locked limits (2,000 / 3,000), timezone Asia/Bangkok |
-| `src/state/store.js` | CREATE — JSON persistence (merchants, feedback, daily spend) |
+| `src/policy/config.js` | CREATE — locked limits (2,000 / 3,000), timezone Asia/Bangkok, risk-score weights (versioned with policyVersion) |
+| `src/state/store.js` | CREATE — JSON persistence (merchants, feedback, daily spend) with **atomic write (tmp + fsync + rename) + write queue + lockfile** (§7.1) |
 | `src/audit/log.js` | CREATE — append-only JSONL decision log |
 | `src/policy/feedback.js` | CREATE — persistent owner feedback, bounded by §2.5 |
+| `src/policy/risk.js` | CREATE — pure deterministic risk-score formula with named signals + weights (§7.3); no LLM anywhere in scoring |
+| `src/policy/approval.js` | CREATE — owner approval tokens: authenticate approver (owner id), authorize exact bill, one-time use, expiry (§7.4) |
 | `src/policy/engine.js` | REWRITE (was comments only) — immutable rules → budget+reservation → baseline → risk score |
 | `src/agent/loop.js` | REWRITE (was comments only) — v2 states, validation, idempotency, logging |
 | `src/signing/service.js` | REWRITE (was comments only) — auth object + refusal logic, no live signing |
@@ -134,6 +136,12 @@ Work in this order. Each step ends with its tests passing before the next starts
 13. Two concurrent bills compete for remaining budget → reservation prevents overspending.
 14. Restart after recording feedback → feedback + decision history persist.
 15. Rejected bill traverses the loop → `BLOCKED`, zero signing calls, zero transactions.
+16. Crash during a state write → store file is intact (old version) or new version, never half-written JSON.
+17. Duplicate intake of the same bill (same idempotency key) → identical decision returned, no second authorization, no second payment attempt.
+18. Restart between `AUTHORIZED` and `EXECUTING` → recovery finds the in-flight bill, does not create a second authorization or payment attempt.
+19. Risk score recomputed by hand from the logged signal breakdown equals the verdict's `riskScore` (formula is deterministic and auditable).
+20. Approval from a non-owner Telegram user id → rejected, logged as a security event, owner alerted; approval token for bill A cannot approve bill B.
+21. Mock "submitted but failed receipt" → state `FAILED`, never `VERIFIED`; budget reservation released; owner notified.
 
 ## 5. Technical risks
 
@@ -146,6 +154,63 @@ Work in this order. Each step ends with its tests passing before the next starts
 7. **`npm test` is broken today** (missing `test/`). First green run only counts after the test files land — don't report "tests pass" from an empty run.
 8. **Build machine still undecided** (Windows / Prized "orange" / NexNodo). It blocks Step 0, not the design — but it must be picked before hacking starts, because the testnet key file lives on Windows.
 
+9. **Crash mid-write corrupts state.** A direct overwrite of `merchants.json`/`feedback.json` that is interrupted leaves half-written JSON and the agent loses its memory. Mitigation: atomic write only (§7.1), tested by killing the process mid-write (test 16).
+10. **Restart mid-transaction double-pays.** If the process dies after signing/submitting but before recording, the restart can pay twice. Mitigation: persist the state transition BEFORE the external action, and reconcile in-flight states on startup by checking Hedera (§7.2, §7.5; tests 17–18, 21).
+11. **Approval spoofing via Telegram.** Anyone who finds the bot could try to approve payments. Mitigation: owner-id authentication + bill-bound one-time approval tokens (§7.4, test 20); unknown-id approval attempts are security events, logged and alerted.
+
 ## 6. What this plan deliberately does NOT do (v2 §6)
 
 No live Hedera transaction or signing · no BillScope extraction · no web upload / live Telegram bot · no HCS · no cross-chain · no model training (Day 1 "learning" = persistent bounded feedback + baseline updates only) · no dashboard / video.
+
+---
+
+## 7. Additional requirements (added Dec 3, before hacking — same authority as v2)
+
+These five requirements are part of the Day 1 plan. v2 remains the Source of Truth; nothing here contradicts it — each item tightens a mechanism v2 already requires.
+
+### 7.1 Persistent Store: atomic writes + no concurrent modification
+
+- **Atomic write, always.** Every state write goes: write temp file → `fsync` → atomic `rename` over the live file. Never write directly over the live file. A crash at any point leaves either the old complete file or the new complete file — never half-written JSON.
+- **Single-writer discipline.** All state mutations go through one store module with a serialized write queue (no two writes interleave). A lockfile (exclusive create, `wx` flag) refuses a second process owning the same store; the second process exits with a clear error instead of corrupting state.
+- **Read-modify-write is one unit.** Load → mutate → atomic write happens under the same lock; no gap where another writer can slip in between.
+- **Test:** kill the process mid-write (test 16) — the store must load cleanly afterwards.
+
+### 7.2 Idempotency: intake → execution, including restart mid-transaction
+
+- **One idempotency key per bill**, derived from stable bill identity (`source + bill id + payeeId + amountThb + dueDate`). The same bill arriving twice (Telegram retry, web double-submit, re-delivery after restart) maps to the same key.
+- **Coverage is end-to-end:**
+  - Intake: duplicate delivery returns the original decision — no second evaluation side effects.
+  - Evaluation: the same key returns the cached verdict from the decision log.
+  - Authorization: one authorization per bill; re-request returns the existing auth, never a second one.
+  - Execution: at most one payment attempt per bill, ever.
+- **Write-ahead state.** Persist the state transition BEFORE the external action: persist `AUTHORIZED` + budget reservation before calling the Signing Service; persist `EXECUTING` before submitting a transaction. The record of intent exists before the money moves.
+- **Restart recovery.** On startup, scan for in-flight states (`AUTHORIZED` with an unused auth, `EXECUTING` with no receipt). Day 1 (mock): mark them `FAILED`, release the budget reservation, log the recovery. Day 2 (live): reconcile each one against Hedera first — if the tx landed, mark `VERIFIED` with the receipt; if not, `FAILED` + release. Never re-send blindly.
+- **Tests:** 17 (duplicate intake), 18 (restart between `AUTHORIZED` and `EXECUTING`).
+
+### 7.3 Risk Score: a formula, not a feeling
+
+- **Fixed, documented, versioned formula.** The score is a weighted sum of named signals with fixed weights that sum to 100, stored in config next to `policyVersion`:
+  - payee familiarity + baseline confidence (weight 25)
+  - amount deviation from the payee median (weight 25)
+  - unusual timing / frequency (weight 15)
+  - duplicate indicators (weight 15)
+  - extraction / format confidence (weight 10)
+  - daily budget pressure (weight 10)
+  - Each signal is scored 0–100 by a stated rule (e.g. amount deviation: 0 inside the normal band, scaling to 100 at 5× the median; unknown payee: familiarity = 100 by rule, not by judgment).
+- **Every verdict carries its signal breakdown** (`signals: [{ name, value, weight, contribution }]`) so anyone can recompute the score by hand from the bill + store state. Test 19 asserts recomputation equality.
+- **No LLM in scoring, ever.** The engine is pure functions. An LLM may only rewrite the human-readable `explanation` — it can never change the score or the verdict. Bands stay as v2 §2.4 (0–29 / 30–69 / 70–100).
+
+### 7.4 Owner Approval: authentication + authorization (especially Telegram)
+
+- **Authenticate the approver.** Telegram: the sender's `user.id`/`chat.id` must equal the configured owner id (`TELEGRAM_OWNER_ID` in env). Web (Day 2): a logged-in session. Day 1 implements the check with mock sender ids in tests — the logic exists before the live bot does.
+- **Authorize the exact action.** An approval is a one-time token bound to `{ billId, payeeWallet, amountThb, policyVersion, expiresAt, nonce }`. It approves that bill and nothing else. A token for bill A cannot approve bill B (test 20). Expired or reused tokens are refused.
+- **Approval attempts from unknown ids are security events:** logged, counted, owner alerted. Rate-limit approval attempts.
+- **Approval is recorded** with owner identity, timestamp, bill, channel, and token id in the audit log.
+
+### 7.5 Never call a transaction successful until Hedera says so
+
+- **`VERIFIED` requires a real receipt:** a Hedera transaction receipt with status `SUCCESS`, plus matching transfer details — amount and recipient address equal the approved bill's. A submitted transaction id alone proves nothing (a submitted tx can fail on chain).
+- **Until then the state is `EXECUTING`** (or `FAILED` on error/receipt failure). No success notification, no receipt, no "paid" marking before verification.
+- **Day 1 consequence:** in mock mode the loop ends approvals at `AUTHORIZED` — `VERIFIED` is unreachable without chain verification, and the code path that sets `VERIFIED` must require the receipt object. Day 2 implements the receipt check in `pay.js` (query receipt → compare amount + recipient → then `VERIFIED`).
+- **Test 21:** mock "submitted but failed receipt" → `FAILED`, never `VERIFIED`; budget reservation released; owner notified.
+

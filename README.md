@@ -18,10 +18,15 @@ The difference is not the UI, not the blockchain, not a chatbot. It is **who ini
 
 ## Architecture
 
+- **Intake:** web upload (primary, worldwide) + Telegram bot (receives bill images,
+  sends owner notifications: paid / blocked / needs approval). LINE is
+  deliberately NOT used — regional only, this product is global.
 - **BillScope** (existing concept): reads a bill image/message, extracts amount, due date, payee.
 - **BillSettle** (existing concept): on-chain payment execution and transaction verification.
 - **Agent Loop** (new): receive → analyse → decide → execute → verify.
-- **Policy Engine** (new): spending limits, allowlist, daily limits, risk rules.
+- **Policy Engine** (new): hard limits (2,000 THB/bill, 3,000 THB/day) PLUS smart
+  decisions — behavioral baselines per payee, wallet-address-change fraud
+  detection, risk scoring with explainable reasons, learning from owner feedback.
 - **Signing Service** (new): the agent **never holds the private key**. Signing goes through a separate service that enforces policy a second time.
 
 ## Demo scenarios

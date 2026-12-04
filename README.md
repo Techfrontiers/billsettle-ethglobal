@@ -1,44 +1,58 @@
-# BillSettle — Autonomous Payment Agent
+# BillSettle — x402 Buyer Agent
 
-**An Autonomous Financial Agent That Manages Payments From Detection to Settlement.**
+**Software buys software. The agent is the customer.**
 
 Built from scratch for [ETHGlobal Agentic Markets 2026](https://ethglobal.com/events/agenticmarkets) (solo, Start from Scratch). Target prize: Hedera **Smartest DeFi Agent** ($7,000).
 
-> Status: skeleton + Day 1 plan ready (Dec 2). Hacking starts Dec 4, 2026; submission due Dec 7, 2026 00:00 Bangkok.
+> Status: Day 1 structure complete (Dec 4) — Agent Loop + Policy Engine + Signing boundary + mock sellers + 24 tests, mock mode only. Hacking opened Dec 4, 2026; submission due Dec 7, 2026 00:00 Bangkok.
 
 ## The idea
 
-Most crypto billing systems wait for a human: someone creates the invoice, someone clicks pay, someone checks the receipt. BillSettle flips that — the **agent** owns the whole payment workflow:
+Every crypto payment agent still waits for a human to be the customer. BillSettle flips that — the **agent itself buys**: it finds a seller agent, checks the offer against hard rules, pays in HBAR on Hedera testnet (x402-style pay-per-use), and verifies what it got. No human clicks buy.
 
 ```
-bill arrives → agent reads it → agent analyses it → agent decides → agent pays → agent verifies
+order → agent finds seller → agent checks offer → agent decides
+      → agent pays → agent verifies the goods
 ```
 
-The difference is not the UI, not the blockchain, not a chatbot. It is **who initiates and who owns the decision**.
+The difference is not the UI, not the blockchain, not a chatbot. It is **who the customer is** — and who can change the rules. The money sits in an account the code controls, the rules are written down and cannot be changed mid-flight, and every decision has a public receipt anyone can check. A trustworthy middleman anyone can build, without building a company.
 
-## Architecture
+## What the agent decides
 
-- **Intake:** web upload (primary, worldwide) + Telegram bot (receives bill images,
-  sends owner notifications: paid / blocked / needs approval). LINE is
-  deliberately NOT used — regional only, this product is global.
-- **BillScope** (existing concept): reads a bill image/message, extracts amount, due date, payee.
-- **BillSettle** (existing concept): on-chain payment execution and transaction verification.
-- **Agent Loop** (new): receive → analyse → decide → execute → verify.
-- **Policy Engine** (new): hard limits (2,000 THB/bill, 3,000 THB/day) PLUS smart
-  decisions — behavioral baselines per payee, wallet-address-change fraud
-  detection, risk scoring with explainable reasons, learning from owner feedback.
-- **Signing Service** (new): the agent **never holds the private key**. Signing goes through a separate service that enforces policy a second time.
+The Policy Engine (`src/policy/engine.js`) is pure rules — no network, no keys. An LLM (DeepSeek v4-flash) may **explain** a decision afterwards; it can never change one.
+
+Hard rules (REJECT, no appeal, no override — not even by the owner):
+
+| Rule | Example |
+| --- | --- |
+| Per-purchase limit 0.05 HBAR | 0.08 HBAR offer → REJECT |
+| Seller must be on the allowlist | QuickData (unlisted) → REJECT |
+| Seller wallet must match the allowlist record | wallet changed → REJECT + owner alert |
+| Goods must be from today | report dated yesterday → REJECT |
+| Goods must match the order | ordered gold, offered crude oil → REJECT |
+| Duplicate purchase | same id twice → idempotent no-op |
+
+Adaptive rules (NEEDS_APPROVAL — a human decides):
+
+- Daily automatic budget (0.5 HBAR) would be exceeded — an explicit owner
+  approval overrides the adaptive rules for that one purchase, never a
+  hard rule.
+- Price ≥ 5× the seller's normal price.
+- Risk score 30–69 (70–100 rejects).
+
+The agent **never holds the private key**. Signing goes through a separate Signing Service that enforces the policy a second time, with one-time authorizations bound to the exact purchase.
 
 ## Demo scenarios
 
-- **A — Normal payment (AUTO EXECUTE):** bill 1,250 THB, within limit, payee on allowlist → agent pays on-chain, verifies the transaction, issues a receipt with tx hash.
-- **B — Abnormal payment (BLOCKED):** bill 8,900 THB, over the 2,000 THB limit → policy engine refuses, **no transaction occurs**, owner is notified with the reason.
+- **A — Good buy (AUTO EXECUTE):** DataHub (trusted) offers today's gold report for 0.01 HBAR → agent buys, pays on testnet, verifies, receipt with tx hash.
+- **B — Bad offer (BLOCKED):** QuickData (unlisted) offers a stale report for 0.08 HBAR → policy refuses, **no transaction occurs**, owner is notified with the reason.
+- **C — Trap (BLOCKED):** DataHub offers the right price — but the goods are a crude-oil report, not gold → refused. The agent reads what it is actually buying.
 
 Proving the agent knows when to *stop* matters as much as proving it can act alone.
 
 ## Chain
 
-Hedera testnet (single chain, no cross-chain routing — a 3-day build is not the place for a bridge aggregator). Audit trail of decisions published on HCS.
+Hedera testnet (single chain, no cross-chain routing — a 3-day build is not the place for a bridge aggregator). Audit trail of decisions published on HCS (Day 3).
 
 ## Testnet
 
@@ -51,8 +65,9 @@ Hedera testnet (single chain, no cross-chain routing — a 3-day build is not th
 
 ```bash
 npm install
-cp .env.example .env   # fill in HEDERA_OPERATOR_KEY from the key file on your machine
-npm start
+cp .env.example .env   # fill in HEDERA_OPERATOR_KEY from the key file on your machine (Day 2)
+npm start              # runs the 3 mock scenarios (Day 1)
+npm test               # 24 tests, mock only, no chain
 ```
 
 Requires Node.js 22+. Environment variables are loaded with Node's built-in `--env-file` (no dotenv dependency).
@@ -61,31 +76,46 @@ Requires Node.js 22+. Environment variables are loaded with Node's built-in `--e
 
 ```
 src/
-  server.js          # entrypoint — starts the agent loop
-  agent/loop.js      # Agent Loop: receive → analyse → decide → execute → verify (Day 1)
-  policy/engine.js   # Policy Engine: limits, allowlist, risk rules (Day 1)
-  signing/service.js # Signing Service: holds the key, signs only policy-approved txs (Day 1 interface, Day 2 live)
-  billscope/extract.js # Bill extraction: amount, due date, payee (Day 2)
-  billsettle/pay.js    # On-chain payment + tx verification on Hedera testnet (Day 2)
-  audit/hcs.js         # Decision audit trail on HCS + receipts (Day 3)
+  server.js            # entrypoint — runs the mock demo scenarios
+  config.js            # demo parameters: limits, risk bands, timezone
+  agent/loop.js        # Agent Loop: receive → analyse → decide → execute → verify
+  policy/engine.js     # Policy Engine: hard rules + adaptive rules + risk score
+  seller/registry.js   # Allowlist: trusted sellers + verified wallets + baselines
+  seller/mock.js       # Mock seller agents + the 3 demo offers (Day 1)
+  signing/service.js   # Signing Service: one-time auth, refusal behaviour (Day 1 mock, Day 2 live)
+  chain/pay.js         # On-chain HBAR payment + receipt verification (Day 2)
+  audit/log.js         # Append-only JSONL decision log
+  audit/hcs.js         # Decision audit trail on HCS (Day 3)
+  decision/explain.js  # LLM explainer (DeepSeek v4-flash), fallback to policy text
+test/
+  policy.test.js       # Policy Engine rules (8 tests)
+  loop.test.js         # Agent Loop, idempotency, owner approval, persistence (8 tests)
+  signing.test.js      # Signing refusals (5 tests)
+  scenarios.test.js    # End-to-end mock scenarios S1/S2/S3 (3 tests)
 demo/
-  scenario-a.md      # normal 1,250 THB auto-execute — demo script
-  scenario-b.md      # abnormal 8,900 THB blocked, zero tx — demo script
-DAY1-PLAN.md         # Day 1 (Dec 4) detailed plan
+  scenario-a.md        # good buy — demo script
+  scenario-b.md        # bad offer blocked — demo script
+  scenario-c.md        # trap (wrong goods) blocked — demo script
+docs/DAY1-PLAN-A.md    # Day 1 plan, adapted from bill-pay to buyer agent
+DAY1-PLAN-v2.md        # superseded bill-pay plan (kept for history)
 ```
 
 ## Plan
 
 | Day | Work | Outcome |
 | --- | --- | --- |
-| Day 1 (Dec 4) | Agent Loop + Policy Engine | It can decide |
-| Day 2 (Dec 5) | Connect BillScope + BillSettle | Real payment on testnet |
-| Day 3 (Dec 6) | 2 scenarios + audit + demo | Demo ready to present |
+| Day 1 (Dec 4) | Agent Loop + Policy Engine (buyer agent) | It can decide |
+| Day 2 (Dec 5) | Real seller endpoint + live HBAR payment on testnet | It can buy for real |
+| Day 3 (Dec 6) | 3 scenarios + HCS audit + demo video | Demo ready to present |
+
+## Pivot note (Dec 4)
+
+This repo started as a bill-payment agent (pay a shop's bills in stablecoin). On Dec 4 the direction changed to **A: x402 buyer agent** — the agent buys data/services itself — because that is the direction where the world actually looks different after it (the customer stops being human). The bill-pay plan (`DAY1-PLAN-v2.md`) and its skeleton modules were superseded; its invariants survived the pivot (hard limits, allowlist, wallet-change fraud check, agent never holds the key, idempotency, decision log) and were re-expressed in HBAR purchase terms in `docs/DAY1-PLAN-A.md`.
 
 ## Definition of done
 
-- [ ] Bill received without manual entry
-- [ ] Agent decides from data + policy
-- [ ] Real on-chain payment to a merchant wallet on testnet
-- [ ] Abnormal bill refused with zero transactions
+- [ ] Agent finds a seller and decides from the offer + policy
+- [ ] Real on-chain HBAR payment to a seller wallet on testnet
+- [ ] Bad offer refused with zero transactions
+- [ ] Wrong-goods trap refused with zero transactions
 - [ ] Transaction hash + audit trail, verifiable afterwards

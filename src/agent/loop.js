@@ -1,14 +1,272 @@
-// Agent Loop (Day 1, Dec 4).
-// Owns the whole payment workflow as a state machine:
+// Agent Loop — Direction A (x402 buyer agent).
 //
-//   RECEIVED → ANALYSED → DECIDED → EXECUTED / REJECTED → VERIFIED
+// Owns the whole purchase workflow as a state machine:
 //
-// - receive(bill): a bill arrives (image/message) — no manual entry.
-// - analyse(bill): BillScope extracts amount, due date, payee.
-// - decide(analysis): Policy Engine returns APPROVE / REJECT / NEEDS_APPROVAL + reason.
-// - execute(decision): APPROVE only — hands the payment to the Signing Service,
-//   then BillSettle pays on-chain and verifies the transaction.
-// - REJECT path: no transaction is created, ever. Owner is notified with the reason.
-// - Every state change is written to the decision log (Day 3: published to HCS).
+//   RECEIVED → ANALYSED → DECIDED
+//     → BLOCKED            (REJECT: no signing request, no transaction, ever)
+//     → PENDING_APPROVAL   (NEEDS_APPROVAL: waits for an authenticated owner)
+//     → AUTHORIZED → EXECUTING → VERIFIED | FAILED   (APPROVE only)
 //
-// Day 1 scope: the loop + mock bills. No real chain transactions yet (Day 2).
+// Rules the loop enforces on top of the Policy Engine:
+// - Idempotency: a purchase id seen before returns its recorded outcome and
+//   never creates a second payment attempt (also after a process restart).
+// - Budget reservation: an APPROVED purchase reserves its amount against the
+//   daily budget until it settles, so two concurrent purchases cannot both
+//   pass against the same remaining budget.
+// - Owner approval overrides the adaptive rules (daily limit, price
+//   anomaly, risk bands) for that one purchase. It can never override
+//   a hard rule: the purchase is re-evaluated before approval takes effect,
+//   and a hard REJECT stays rejected.
+// - VERIFIED in mock mode means "mock receipt recorded, mock:true". A mock
+//   receipt is never a real VERIFIED. Day 2 replaces the mock executor with
+//   chain/pay.js, which verifies the real Hedera receipt.
+// - Every state transition is written to the decision log.
+
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { join } from 'node:path';
+import { TIMEZONE } from '../config.js';
+import { evaluate, todayIn } from '../policy/engine.js';
+import { findSeller } from '../seller/registry.js';
+import { SigningService } from '../signing/service.js';
+import { DecisionLog } from '../audit/log.js';
+
+// Persistent state, written atomically (temp file + rename) so a crash
+// mid-write can never leave a half-written ledger.
+export class AgentStore {
+  constructor(dataDir) {
+    this.dataDir = dataDir;
+    this.file = join(dataDir, 'state.json');
+    mkdirSync(dataDir, { recursive: true });
+    this.state = this.load();
+  }
+
+  load() {
+    if (!existsSync(this.file)) {
+      return this.fresh();
+    }
+    try {
+      const parsed = JSON.parse(readFileSync(this.file, 'utf8'));
+      return { ...this.fresh(), ...parsed };
+    } catch {
+      return this.fresh();
+    }
+  }
+
+  fresh() {
+    return {
+      day: todayIn(TIMEZONE),
+      spentTodayHbar: 0,
+      reservations: {}, // purchaseId -> amount Hbar
+      seen: {}, // purchaseId -> { verdict, state, ts }
+      feedback: { approvedPatterns: [], rejectedPatterns: [] },
+    };
+  }
+
+  save() {
+    const tmp = `${this.file}.tmp-${process.pid}`;
+    writeFileSync(tmp, JSON.stringify(this.state, null, 2));
+    renameSync(tmp, this.file);
+  }
+
+  // A new day resets the daily budget and reservations.
+  rolloverIfNeeded(today) {
+    if (this.state.day !== today) {
+      this.state.day = today;
+      this.state.spentTodayHbar = 0;
+      this.state.reservations = {};
+      this.save();
+    }
+  }
+
+  reservedTotal() {
+    return Object.values(this.state.reservations).reduce((a, b) => a + b, 0);
+  }
+}
+
+export class AgentLoop {
+  constructor({ dataDir = './data', mode = 'mock', today = null } = {}) {
+    this.mode = mode;
+    this.today = today || todayIn(TIMEZONE);
+    this.store = new AgentStore(dataDir);
+    this.store.rolloverIfNeeded(this.today);
+    this.log = new DecisionLog(join(dataDir, 'decision-log.jsonl'));
+    this.signing = new SigningService({ mode });
+    this.signingCalls = 0; // tests assert this stays 0 for rejected purchases
+  }
+
+  contextFor(purchase) {
+    const seller = findSeller(purchase.sellerId);
+    return {
+      today: this.today,
+      spentTodayHbar: this.store.state.spentTodayHbar,
+      reservedHbar: this.store.reservedTotal(),
+      seenPurchaseIds: new Set(Object.keys(this.store.state.seen)),
+      feedback: this.store.state.feedback,
+      sellerBaseline: seller
+        ? {
+            medianHbar: seller.baselineMedianHbar,
+            observations: seller.baselineObservations,
+            confidence: seller.baselineConfidence,
+          }
+        : null,
+    };
+  }
+
+  // Runs one purchase end to end. Returns the terminal outcome.
+  // ownerApproved is set only by approvePending() after an explicit owner
+  // approval of THIS purchase: it overrides the adaptive rules, never a
+  // hard rule.
+  async processPurchase(purchase, { ownerApproved = false } = {}) {
+    const log = (event, extra = {}) =>
+      this.log.record({ event, purchaseId: purchase.id, ...extra });
+
+    // Idempotency: never process the same purchase twice.
+    const seen = this.store.state.seen[purchase.id];
+    if (seen) {
+      log('DUPLICATE_SKIPPED', { priorVerdict: seen.verdict, priorState: seen.state });
+      return { ...seen, duplicate: true, signingCalls: this.signingCalls };
+    }
+
+    log('RECEIVED', { sellerId: purchase.sellerId, priceHbar: purchase.priceHbar });
+    const decision = evaluate(purchase, {
+      ...this.contextFor(purchase),
+      ownerApproved,
+    });
+    log('DECIDED', {
+      verdict: decision.verdict,
+      riskScore: decision.riskScore,
+      reasons: decision.reasons,
+      policyVersion: decision.policyVersion,
+    });
+
+    if (decision.verdict === 'REJECT') {
+      this.store.state.seen[purchase.id] = { verdict: 'REJECT', state: 'BLOCKED', ts: Date.now() };
+      this.store.save();
+      log('BLOCKED', { reasons: decision.reasons });
+      if (decision.reasons.includes('WALLET_CHANGED')) {
+        log('OWNER_ALERT_HIGH', { reason: 'WALLET_CHANGED', sellerId: purchase.sellerId });
+      }
+      // A rejection creates no signing request and no transaction. The owner
+      // is notified with the human-readable reason (the demo shows this).
+      return { verdict: 'REJECT', state: 'BLOCKED', decision, signingCalls: this.signingCalls };
+    }
+
+    if (decision.verdict === 'NEEDS_APPROVAL') {
+      this.store.state.seen[purchase.id] = {
+        verdict: 'NEEDS_APPROVAL',
+        state: 'PENDING_APPROVAL',
+        ts: Date.now(),
+      };
+      this.store.save();
+      log('PENDING_APPROVAL', { reasons: decision.reasons });
+      return { verdict: 'NEEDS_APPROVAL', state: 'PENDING_APPROVAL', decision, signingCalls: this.signingCalls };
+    }
+
+    // APPROVE: reserve budget, authorize, sign, execute (mock on Day 1).
+    this.store.state.reservations[purchase.id] = purchase.priceHbar;
+    this.store.save();
+    log('AUTHORIZED_PENDING', { reservedHbar: purchase.priceHbar });
+
+    const auth = this.signing.issueAuthorization({ purchase, decision });
+    if (!auth.ok) {
+      delete this.store.state.reservations[purchase.id];
+      this.store.save();
+      log('SIGNING_REFUSED', { code: auth.code });
+      return { verdict: 'REJECT', state: 'FAILED', decision, signingRefusal: auth, signingCalls: this.signingCalls };
+    }
+    this.signingCalls += 1;
+    const signed = this.signing.sign({
+      authId: auth.auth.id,
+      sellerWallet: purchase.sellerWallet,
+      amountHbar: purchase.priceHbar,
+    });
+    if (!signed.ok) {
+      delete this.store.state.reservations[purchase.id];
+      this.store.save();
+      log('SIGNING_REFUSED', { code: signed.code });
+      return { verdict: 'REJECT', state: 'FAILED', decision, signingRefusal: signed, signingCalls: this.signingCalls };
+    }
+
+    // Mock execution (Day 1): no chain transaction. Day 2 calls chain/pay.js.
+    const receipt = {
+      mock: true,
+      txId: `mock-${randomUUID()}`,
+      sellerWallet: purchase.sellerWallet,
+      amountHbar: purchase.priceHbar,
+      verified: true, // mock receipt verified against mock state only
+    };
+    delete this.store.state.reservations[purchase.id];
+    this.store.state.spentTodayHbar += purchase.priceHbar;
+    this.store.state.seen[purchase.id] = { verdict: 'APPROVE', state: 'VERIFIED', ts: Date.now() };
+    this.store.save();
+    log('VERIFIED_MOCK', { txId: receipt.txId, amountHbar: purchase.priceHbar });
+    return { verdict: 'APPROVE', state: 'VERIFIED', decision, receipt, signingCalls: this.signingCalls };
+  }
+
+  // Owner decision on a PENDING_APPROVAL purchase. The purchase is
+  // re-evaluated first: approval can override the daily limit, never a hard
+  // rule (over-limit, allowlist, wallet change, stale goods, mismatch).
+  async approvePending(purchase, { ownerId, reason = '' } = {}) {
+    const seen = this.store.state.seen[purchase.id];
+    if (!seen || seen.state !== 'PENDING_APPROVAL') {
+      return { ok: false, code: 'NOT_PENDING', detail: `purchase ${purchase.id} is not pending approval` };
+    }
+    // Re-run the policy as an owner-approved purchase: the adaptive rules
+    // are skipped, every hard rule (over-limit, allowlist, wallet change,
+    // stale goods, mismatch, duplicate) still applies and a hard REJECT
+    // stays rejected.
+    // The purchase's own id is excluded from the duplicate check: it is
+    // PENDING, not executed — approving it must not trip on itself.
+    const checkContext = {
+      ...this.contextFor(purchase),
+      ownerApproved: true,
+    };
+    checkContext.seenPurchaseIds = new Set(
+      [...checkContext.seenPurchaseIds].filter((id) => id !== purchase.id),
+    );
+    const decision = evaluate(purchase, checkContext);
+    if (decision.verdict === 'REJECT') {
+      this.log.record({
+        event: 'OWNER_APPROVAL_REFUSED',
+        purchaseId: purchase.id,
+        ownerId,
+        reasons: decision.reasons,
+      });
+      return { ok: false, code: 'HARD_RULE', reasons: decision.reasons };
+    }
+    this.recordFeedback({ purchase, action: 'approve', ownerId, reason });
+    // Mark as approved by owner and run it through the normal path, with
+    // the owner approval carried through so it actually executes.
+    delete this.store.state.seen[purchase.id];
+    this.store.save();
+    this.log.record({ event: 'OWNER_APPROVED', purchaseId: purchase.id, ownerId, reason });
+    return { ok: true, ...(await this.processPurchase(purchase, { ownerApproved: true })) };
+  }
+
+  // Persistent owner feedback: learned patterns only, never a permission to
+  // break a hard rule. Feedback survives restarts (it lives in state.json).
+  recordFeedback({ purchase, action, ownerId, reason = '' }) {
+    const pattern = {
+      sellerId: purchase.sellerId,
+      sellerWallet: purchase.sellerWallet,
+      goodsType: purchase.goodsType,
+      priceHbar: purchase.priceHbar,
+    };
+    const list =
+      action === 'approve'
+        ? this.store.state.feedback.approvedPatterns
+        : this.store.state.feedback.rejectedPatterns;
+    if (!list.some((p) => JSON.stringify(p) === JSON.stringify(pattern))) {
+      list.push(pattern);
+    }
+    this.store.save();
+    this.log.record({
+      event: 'OWNER_FEEDBACK',
+      purchaseId: purchase.id,
+      ownerId,
+      action,
+      reason,
+    });
+  }
+}

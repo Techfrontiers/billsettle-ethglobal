@@ -1,0 +1,21 @@
+[Unit]
+Description=BillSettle seller agent — QuickData (NOT on the allowlist; the agent must refuse it)
+After=network.target
+
+[Service]
+Type=simple
+User=billsettle-seller
+Group=billsettle-seller
+WorkingDirectory=/opt/billsettle-ethglobal
+ExecStart=/usr/bin/node src/seller/server.js
+Environment=BILLSETTLE_SELLER_PORT=28083
+Environment=SELLER_ID=quickdata
+Environment=SELLER_NAME=QuickData
+Environment=SELLER_WALLET=0.0.1002
+Environment=PRICE_HBAR=0.08
+Environment=GOODS_DATE_OFFSET_DAYS=-1
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

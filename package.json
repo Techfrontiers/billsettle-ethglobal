@@ -7,8 +7,11 @@
   "main": "src/server.js",
   "name": "billsettle-ethglobal",
   "scripts": {
-    "start": "node --env-file=.env src/server.js",
-    "test": "node --test test/policy.test.js test/loop.test.js test/signing.test.js test/scenarios.test.js test/chain.test.js"
+    "start": "node src/server.js",
+    "start:mock": "node src/server.js --mock",
+    "signer": "node src/signing/server.js",
+    "seller": "node src/seller/server.js",
+    "test": "node --test test/policy.test.js test/loop.test.js test/signing.test.js test/scenarios.test.js test/chain.test.js test/signing-server.test.js test/seller-endpoint.test.js test/hcs.test.js"
   },
   "type": "module",
   "version": "0.1.0"

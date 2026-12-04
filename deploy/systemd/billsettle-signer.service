@@ -1,0 +1,19 @@
+[Unit]
+Description=BillSettle Signing Service (separate process, holds the Hedera operator key)
+After=network.target
+
+[Service]
+Type=simple
+User=billsettle-signer
+Group=billsettle-signer
+WorkingDirectory=/opt/billsettle-ethglobal
+ExecStart=/usr/bin/node src/signing/server.js
+Environment=BILLSETTLE_MODE=live
+Environment=BILLSETTLE_SIGNING_PORT=28081
+Restart=on-failure
+RestartSec=5
+# The key file is read lazily at sign time; a missing key makes /sign
+# refuse with KEY_NOT_AVAILABLE instead of crash-looping.
+
+[Install]
+WantedBy=multi-user.target

@@ -1,11 +1,11 @@
 // Signing Service boundary — Direction A.
 //
 // The agent NEVER holds the private key. Only this service loads it (from
-// its own environment, Day 2), and it signs a payment ONLY when every check
-// below holds. Day 1 implements the interface and the refusal behaviour
-// only: no key is loaded, no real signature is produced — sign() returns a
-// mock receipt marked mock:true so a test can never mistake it for a real
-// transaction.
+// its own key file, Day 2), and it signs a payment ONLY when every check
+// below holds. In mock mode sign() returns a mock receipt marked mock:true
+// so a test can never mistake it for a real transaction. In live mode the
+// service runs as its own process (src/signing/server.js, own OS user) and
+// the server executes the real Hedera transfer after this check passes.
 //
 // Authorization is one-time and bound to the exact purchase: purchase id,
 // seller wallet, amount, policy decision + version, expiry, nonce.
@@ -50,6 +50,12 @@ export class SigningService {
 
   // Signs only when the authorization is valid, unused, unexpired and the
   // payment details match it exactly. Anything else -> refuse, sign nothing.
+  //
+  // Mock mode returns a mock receipt (mock:true) — a test can never
+  // mistake it for a real transaction. Live mode returns ok with
+  // receipt:null: the Signing SERVER (the only live caller) executes the
+  // real Hedera payment after this check and attaches the real receipt.
+  // The Agent Loop never treats a result without a receipt as VERIFIED.
   sign({ authId, sellerWallet, amountHbar }) {
     const auth = this.authorizations.get(authId);
     if (!auth) return this.refuse('UNKNOWN_AUTHORIZATION', authId);
@@ -63,15 +69,20 @@ export class SigningService {
     }
     auth.used = true;
     if (this.mode === 'live') {
-      // Day 2: load the key from this service's own environment and sign
-      // the real Hedera transfer here. Not implemented on Day 1.
-      throw new Error('live signing is not implemented on Day 1 (mock mode only)');
+      return { ok: true, mock: false, authId: auth.id, receipt: null };
     }
     return {
       ok: true,
       mock: true,
       authId: auth.id,
-      note: 'mock signature — no key loaded, no chain transaction (Day 1)',
+      receipt: {
+        mock: true,
+        txId: `mock-${randomUUID()}`,
+        sellerWallet,
+        amountHbar,
+        verified: true, // mock receipt verified against mock state only
+      },
+      note: 'mock signature — no key loaded, no chain transaction (Day 2)',
     };
   }
 

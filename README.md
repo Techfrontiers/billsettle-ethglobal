@@ -4,7 +4,7 @@
 
 Built from scratch for [ETHGlobal Agentic Markets 2026](https://ethglobal.com/events/agenticmarkets) (solo, Start from Scratch). Target prize: Hedera **Smartest DeFi Agent** ($7,000).
 
-> Status: Day 1 structure complete (Dec 4) — Agent Loop + Policy Engine + Signing boundary + mock sellers + 25 mock tests. Real payment module (`src/chain/pay.js`) written Dec 4, verified build-only (7 chain tests, no key, no network) — live run pending Day 2 (needs the operator key on the box). Hacking opened Dec 4, 2026; submission due Dec 7, 2026 00:00 Bangkok.
+> Status: Day 2 complete (Dec 4) — Signing Service is a real separate process (own OS user `billsettle-signer`, HMAC-signed requests, one-time auth) + real seller agents over HTTP (DataHub on 28082, QuickData on 28083) + HCS audit trail wired to topic `0.0.11723178` (every decision + payment proof published via the Signing Service) + 54 tests. Live testnet payment is wired and waiting on the operator key file (see below); no live transaction has been submitted yet. Hacking opened Dec 4, 2026; submission due Dec 7, 2026 00:00 Bangkok.
 
 ## The idea
 
@@ -52,25 +52,83 @@ Proving the agent knows when to *stop* matters as much as proving it can act alo
 
 ## Chain
 
-Hedera testnet (single chain, no cross-chain routing — a 3-day build is not the place for a bridge aggregator). Audit trail of decisions published on HCS (Day 3).
+Hedera testnet (single chain, no cross-chain routing — a 3-day build is not the place for a bridge aggregator). Audit trail of decisions published on HCS (topic `0.0.11723178`, wired Day 2).
 
 ## Testnet
 
 - Operator account: `0.0.11628718` — [HashScan testnet](https://hashscan.io/testnet/account/0.0.11628718)
 - Balance at setup: 1,000 test HBAR (Dec 2, 2026)
 - EVM address: `0x751c6fcad7989312ae63a233cb49ce818a710d7e`
-- The operator private key lives in a file on the builder's own machine only. It is never committed, never pasted in chat, never in this repo.
+- The operator private key lives in `.secrets/hedera-operator-key` on the
+  box (mode 600, owner `billsettle-signer`), placed by hand. It is never
+  committed, never pasted in chat, never in this repo, never logged.
 
 ## Setup
 
 ```bash
 npm install
-cp .env.example .env   # fill in HEDERA_OPERATOR_KEY from the key file on your machine (Day 2)
-npm start              # runs the 3 mock scenarios (Day 1)
-npm test               # 32 tests: 25 mock + 7 chain (build-only, no key, no network)
+npm test               # 47 tests: 32 Day 1 + 15 Day 2 (signing server + seller endpoint, no key, no network)
 ```
 
-Requires Node.js 22+. Environment variables are loaded with Node's built-in `--env-file` (no dotenv dependency).
+Requires Node.js 22+. No `.env` file is used anymore: the Signing Service
+reads its secrets from files under `.secrets/` (see below).
+
+## Day 2 architecture — separate processes, separate users
+
+The agent never holds the private key. Signing runs in its own process
+under its own OS user; the sellers are their own processes too. All
+three talk HTTP on localhost only — nothing is exposed publicly.
+
+| Process | User | Port | What it does |
+| --- | --- | --- | --- |
+| Signing Service (`src/signing/server.js`) | `billsettle-signer` | 28081 | One-time auth + HMAC check + (live) real Hedera transfer |
+| Seller — DataHub (`src/seller/server.js`) | `billsettle-seller` | 28082 | x402 offer + delivery of the gold report (allowlisted) |
+| Seller — QuickData (`src/seller/server.js`) | `billsettle-seller` | 28083 | x402 offer, stale + over budget (NOT allowlisted) |
+
+One-time setup on the box (as root):
+
+```bash
+sudo bash scripts/setup-day2.sh   # users + .secrets + HMAC secret + systemd units + start
+```
+
+Secrets (never in git — `.secrets/` is gitignored):
+
+- `.secrets/hmac-secret` — shared HMAC secret between the agent and the
+  Signing Service, generated once by the setup script (mode 600, owner
+  `billsettle-signer`). Every agent→signer request is HMAC-SHA256 signed
+  (method + path + timestamp + nonce + body); the server rejects missing,
+  stale (>5 min), tampered, or replayed requests with 401.
+- `.secrets/hedera-operator-key` — the operator private key for
+  `0.0.11628718`, placed **by hand** (mode 600, owner `billsettle-signer`).
+  The loader accepts a `0x` prefix, surrounding whitespace, and extra
+  lines — it takes the first line that looks like a 64-hex key. **If the
+  file is missing, the signer still starts** and answers `/health`, but
+  `/sign` refuses with `KEY_NOT_AVAILABLE` — no crash-loop, no fake
+  success. The key value is never printed or logged anywhere.
+
+Run the demo (needs the three services up):
+
+```bash
+npm start              # live HTTP mode: S1 buy / S2 blocked / S3 trap, over real HTTP
+npm run start:mock     # Day 1 in-process mock mode (no services needed)
+```
+
+In mock mode the Signing Service returns a mock receipt (`mock: true`).
+In live mode (systemd unit, `BILLSETTLE_MODE=live`) `/sign` submits a
+real Hedera testnet transfer and returns the verified receipt with txId
+and HashScan link. The live payment test is a separate step — no live
+transaction has been submitted yet.
+
+## HCS audit trail
+
+Every terminal decision (APPROVE / REJECT / NEEDS_APPROVAL, with reason
+codes) and every payment result is published to Hedera Consensus Service
+topic `0.0.11723178` via the Signing Service's `POST /audit` endpoint
+(HMAC-gated, same as signing). The topic id is read at runtime from
+`.secrets/hcs-topic-id` — never hardcoded. The audit message is compact
+(< 1024 bytes, the HCS limit) and carries the decision, the tx hash,
+and the receipt status. A failed publish is logged and never changes
+the purchase outcome. In mock mode the audit is recorded locally only.
 
 ## Project layout
 
@@ -82,16 +140,29 @@ src/
   policy/engine.js     # Policy Engine: hard rules + adaptive rules + risk score
   seller/registry.js   # Allowlist: trusted sellers + verified wallets + baselines
   seller/mock.js       # Mock seller agents + the 3 demo offers (Day 1)
-  signing/service.js   # Signing Service: one-time auth, refusal behaviour (Day 1 mock, Day 2 live)
-  chain/pay.js         # Real HBAR transfer + record verification (written Dec 4, live run Day 2)
+  signing/service.js   # Signing Service: one-time auth, refusal behaviour (in-process core)
+  signing/server.js    # Signing Service as a separate process: HTTP + HMAC + live executor
+  signing/client.js    # Signing Service client (HMAC-signed requests, same interface)
+  signing/hmac.js      # HMAC-SHA256 request signing + replay protection
+  signing/keyfile.js   # Operator key file loader (0x prefix, whitespace, extra lines)
+  seller/server.js     # Seller agent as a separate process: x402 offer + /goods delivery
+  seller/client.js     # Seller client: fetch offer/goods + build purchase + verify delivery
+  chain/pay.js         # Real HBAR transfer + record verification (live run Day 2)
   audit/log.js         # Append-only JSONL decision log
-  audit/hcs.js         # Decision audit trail on HCS (Day 3)
+  audit/hcs.js         # HCS audit trail (live publish via the Signing Service)
+  audit/client.js      # HCS audit client (HMAC-signed POST to the signer /audit)
   decision/explain.js  # LLM explainer (DeepSeek v4-flash), fallback to policy text
+deploy/systemd/        # billsettle-signer + two seller units (installed by scripts/setup-day2.sh)
+scripts/setup-day2.sh  # box setup: OS users + .secrets + HMAC secret + systemd units
 test/
   policy.test.js       # Policy Engine rules (8 tests)
   loop.test.js         # Agent Loop, idempotency, owner approval, persistence (8 tests)
   signing.test.js      # Signing refusals (5 tests)
   scenarios.test.js    # End-to-end mock scenarios S1/S2/S3 (3 tests)
+  chain.test.js        # Real payment module, build-only (7 tests)
+  signing-server.test.js # Signing over real HTTP: HMAC, replay, one-time auth, live-no-key (9 tests)
+  seller-endpoint.test.js # Seller over real HTTP: offers, variants, end-to-end (6 tests)
+  hcs.test.js          # HCS audit: message format, topic file, /audit endpoint, loop audit (6 tests)
 demo/
   scenario-a.md        # good buy — demo script
   scenario-b.md        # bad offer blocked — demo script
@@ -105,7 +176,7 @@ DAY1-PLAN-v2.md        # superseded bill-pay plan (kept for history)
 | Day | Work | Outcome |
 | --- | --- | --- |
 | Day 1 (Dec 4) | Agent Loop + Policy Engine (buyer agent) | It can decide |
-| Day 2 (Dec 5) | Real seller endpoint + live HBAR payment on testnet | It can buy for real |
+| Day 2 (Dec 4) | Separate Signing Service + HMAC + real seller endpoints | It can buy for real (live payment test pending) |
 | Day 3 (Dec 6) | 3 scenarios + HCS audit + demo video | Demo ready to present |
 
 ## Pivot note (Dec 4)
@@ -114,8 +185,8 @@ This repo started as a bill-payment agent (pay a shop's bills in stablecoin). On
 
 ## Definition of done
 
-- [ ] Agent finds a seller and decides from the offer + policy
-- [ ] Real on-chain HBAR payment to a seller wallet on testnet
+- [x] Agent finds a seller and decides from the offer + policy (Day 2: real HTTP seller endpoint + Policy Engine)
+- [ ] Real on-chain HBAR payment to a seller wallet on testnet (wired, live test pending)
 - [ ] Bad offer refused with zero transactions
 - [ ] Wrong-goods trap refused with zero transactions
 - [ ] Transaction hash + audit trail, verifiable afterwards

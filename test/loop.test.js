@@ -108,6 +108,18 @@ test('T15: rejected purchase traverses the loop -> BLOCKED, zero signing calls',
   assert.equal(r.receipt, undefined);
 });
 
+test('T6b: duplicate return carries the original decision (demo must not crash on re-run)', async () => {
+  const loop = freshLoop();
+  const p = goodPurchase('t-dup-decision');
+  const first = await loop.processPurchase(p);
+  assert.equal(first.verdict, 'APPROVE');
+  const second = await loop.processPurchase(p);
+  assert.equal(second.duplicate, true);
+  assert.ok(second.decision, 'duplicate must include the original decision');
+  assert.equal(second.decision.verdict, 'APPROVE');
+  assert.equal(second.decision.policyVersion, 'a-1.0.0');
+});
+
 test('owner approval can override the daily limit but never a hard rule', async () => {
   const loop = freshLoop();
   loop.store.state.spentTodayHbar = 0.48;

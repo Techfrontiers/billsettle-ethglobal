@@ -1,0 +1,20 @@
+[Unit]
+Description=BillSettle seller agent — DataHub (trusted, allowlisted)
+After=network.target
+
+[Service]
+Type=simple
+User=billsettle-seller
+Group=billsettle-seller
+WorkingDirectory=/opt/billsettle-ethglobal
+ExecStart=/usr/bin/node src/seller/server.js
+Environment=BILLSETTLE_SELLER_PORT=28082
+Environment=SELLER_ID=datahub
+Environment=SELLER_NAME=DataHub
+Environment=SELLER_WALLET=0.0.1001
+Environment=PRICE_HBAR=0.01
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

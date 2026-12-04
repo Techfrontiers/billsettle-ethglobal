@@ -23,12 +23,12 @@
 // - Every state transition is written to the decision log.
 
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
-import { randomUUID } from 'node:crypto';
 import { join } from 'node:path';
 import { TIMEZONE } from '../config.js';
 import { evaluate, todayIn } from '../policy/engine.js';
 import { findSeller } from '../seller/registry.js';
 import { SigningService } from '../signing/service.js';
+import { verifyDelivery } from '../seller/client.js';
 import { DecisionLog } from '../audit/log.js';
 
 // Persistent state, written atomically (temp file + rename) so a crash
@@ -85,14 +85,61 @@ export class AgentStore {
 }
 
 export class AgentLoop {
-  constructor({ dataDir = './data', mode = 'mock', today = null } = {}) {
+  // signing: a SigningService (in-process, Day 1 mock/tests) or a
+  // SigningServiceClient (HTTP to the separate signing process, Day 2).
+  // Both expose issueAuthorization/sign with the same { ok, ... } shapes;
+  // the loop awaits them either way. seller: an object with
+  // fetchGoods(purchaseId) (Day 2) — when set, the loop verifies the
+  // delivered goods after payment; when absent, delivery is not checked.
+  // audit: an object with publish(record) — HcsAudit (mock/local) or
+  // HcsAuditClient (HTTP to the signing service's /audit, Day 2). Every
+  // terminal decision is published to HCS through it. A failed publish
+  // is logged and never changes the purchase outcome.
+  constructor({ dataDir = './data', mode = 'mock', today = null, signing = null, seller = null, audit = null } = {}) {
     this.mode = mode;
     this.today = today || todayIn(TIMEZONE);
     this.store = new AgentStore(dataDir);
     this.store.rolloverIfNeeded(this.today);
     this.log = new DecisionLog(join(dataDir, 'decision-log.jsonl'));
-    this.signing = new SigningService({ mode });
+    this.signing = signing || new SigningService({ mode });
+    this.seller = seller;
+    this.audit = audit;
     this.signingCalls = 0; // tests assert this stays 0 for rejected purchases
+  }
+
+  // Publish one decision + payment proof to the audit trail (HCS in live
+  // mode, local log in mock mode). Best-effort by design: the purchase
+  // already happened (or was refused) — an audit failure is recorded,
+  // never thrown, never rewrites the outcome.
+  async auditOutcome({ purchase, decision, receipt = null, state }) {
+    if (!this.audit) return;
+    const record = {
+      purchaseId: purchase.id,
+      verdict: decision.verdict,
+      state,
+      riskScore: decision.riskScore,
+      reasons: decision.reasons,
+      policyVersion: decision.policyVersion,
+      txId: receipt ? receipt.txId || null : null,
+      receiptStatus: receipt ? (receipt.mock ? 'MOCK_VERIFIED' : receipt.status || 'VERIFIED') : 'NONE',
+      amountHbar: purchase.priceHbar,
+      sellerId: purchase.sellerId,
+      sellerWallet: purchase.sellerWallet,
+    };
+    try {
+      const r = await this.audit.publish(record);
+      if (r.ok) {
+        this.log.record({
+          event: 'AUDIT_PUBLISHED',
+          purchaseId: purchase.id,
+          ...(r.sequenceNumber ? { sequenceNumber: r.sequenceNumber } : {}),
+        });
+      } else {
+        this.log.record({ event: 'AUDIT_FAILED', purchaseId: purchase.id, code: r.code });
+      }
+    } catch (err) {
+      this.log.record({ event: 'AUDIT_FAILED', purchaseId: purchase.id, detail: String(err.message) });
+    }
   }
 
   contextFor(purchase) {
@@ -141,7 +188,7 @@ export class AgentLoop {
     });
 
     if (decision.verdict === 'REJECT') {
-      this.store.state.seen[purchase.id] = { verdict: 'REJECT', state: 'BLOCKED', ts: Date.now() };
+      this.store.state.seen[purchase.id] = { verdict: 'REJECT', state: 'BLOCKED', ts: Date.now(), decision };
       this.store.save();
       log('BLOCKED', { reasons: decision.reasons });
       if (decision.reasons.includes('WALLET_CHANGED')) {
@@ -149,6 +196,7 @@ export class AgentLoop {
       }
       // A rejection creates no signing request and no transaction. The owner
       // is notified with the human-readable reason (the demo shows this).
+      await this.auditOutcome({ purchase, decision, state: 'BLOCKED' });
       return { verdict: 'REJECT', state: 'BLOCKED', decision, signingCalls: this.signingCalls };
     }
 
@@ -157,26 +205,31 @@ export class AgentLoop {
         verdict: 'NEEDS_APPROVAL',
         state: 'PENDING_APPROVAL',
         ts: Date.now(),
+        decision,
       };
       this.store.save();
       log('PENDING_APPROVAL', { reasons: decision.reasons });
+      await this.auditOutcome({ purchase, decision, state: 'PENDING_APPROVAL' });
       return { verdict: 'NEEDS_APPROVAL', state: 'PENDING_APPROVAL', decision, signingCalls: this.signingCalls };
     }
 
-    // APPROVE: reserve budget, authorize, sign, execute (mock on Day 1).
+    // APPROVE: reserve budget, authorize, sign, execute.
+    // Signing happens in the separate Signing Service (over HTTP in Day 2,
+    // in-process only in tests/mock). The loop never sees the key.
     this.store.state.reservations[purchase.id] = purchase.priceHbar;
     this.store.save();
     log('AUTHORIZED_PENDING', { reservedHbar: purchase.priceHbar });
 
-    const auth = this.signing.issueAuthorization({ purchase, decision });
+    const auth = await this.signing.issueAuthorization({ purchase, decision });
     if (!auth.ok) {
       delete this.store.state.reservations[purchase.id];
       this.store.save();
       log('SIGNING_REFUSED', { code: auth.code });
+      await this.auditOutcome({ purchase, decision, state: 'FAILED' });
       return { verdict: 'REJECT', state: 'FAILED', decision, signingRefusal: auth, signingCalls: this.signingCalls };
     }
     this.signingCalls += 1;
-    const signed = this.signing.sign({
+    const signed = await this.signing.sign({
       authId: auth.auth.id,
       sellerWallet: purchase.sellerWallet,
       amountHbar: purchase.priceHbar,
@@ -185,22 +238,71 @@ export class AgentLoop {
       delete this.store.state.reservations[purchase.id];
       this.store.save();
       log('SIGNING_REFUSED', { code: signed.code });
+      await this.auditOutcome({ purchase, decision, state: 'FAILED' });
       return { verdict: 'REJECT', state: 'FAILED', decision, signingRefusal: signed, signingCalls: this.signingCalls };
     }
 
-    // Mock execution (Day 1): no chain transaction. Day 2 calls chain/pay.js.
-    const receipt = {
-      mock: true,
-      txId: `mock-${randomUUID()}`,
-      sellerWallet: purchase.sellerWallet,
-      amountHbar: purchase.priceHbar,
-      verified: true, // mock receipt verified against mock state only
-    };
+    // The receipt comes from the Signing Service. A result without a
+    // receipt is never VERIFIED — the money state is unknown, so the
+    // purchase fails instead of claiming success.
+    const receipt = signed.receipt;
+    if (!receipt) {
+      delete this.store.state.reservations[purchase.id];
+      this.store.save();
+      log('NO_RECEIPT', { authId: auth.auth.id });
+      await this.auditOutcome({ purchase, decision, state: 'FAILED' });
+      return { verdict: 'REJECT', state: 'FAILED', decision, signingRefusal: { ok: false, code: 'NO_RECEIPT' }, signingCalls: this.signingCalls };
+    }
     delete this.store.state.reservations[purchase.id];
     this.store.state.spentTodayHbar += purchase.priceHbar;
-    this.store.state.seen[purchase.id] = { verdict: 'APPROVE', state: 'VERIFIED', ts: Date.now() };
+    this.store.state.seen[purchase.id] = { verdict: 'APPROVE', state: 'VERIFIED', ts: Date.now(), decision };
     this.store.save();
-    log('VERIFIED_MOCK', { txId: receipt.txId, amountHbar: purchase.priceHbar });
+    log(receipt.mock ? 'VERIFIED_MOCK' : 'VERIFIED', { txId: receipt.txId, amountHbar: purchase.priceHbar });
+
+    // Day 2: verify what was actually delivered. The payment is already
+    // verified (receipt); if the goods do not match the order, the money
+    // has still left — this is a dispute, not a second payment.
+    if (this.seller) {
+      try {
+        const goods = await this.seller.fetchGoods(purchase.id);
+        const check = verifyDelivery({ purchase, goods });
+        if (!check.ok) {
+          log('DELIVERY_MISMATCH', { reason: check.reason });
+          log('OWNER_ALERT_HIGH', { reason: 'DELIVERY_MISMATCH', sellerId: purchase.sellerId });
+          await this.auditOutcome({ purchase, decision, receipt, state: 'FAILED' });
+          return {
+            verdict: 'APPROVE',
+            state: 'FAILED',
+            decision,
+            receipt,
+            delivery: { ok: false, reason: check.reason },
+            signingCalls: this.signingCalls,
+          };
+        }
+        log('DELIVERY_VERIFIED', { goodsType: goods.goodsType, goodsDate: goods.goodsDate });
+        await this.auditOutcome({ purchase, decision, receipt, state: 'VERIFIED' });
+        return {
+          verdict: 'APPROVE',
+          state: 'VERIFIED',
+          decision,
+          receipt,
+          delivery: { ok: true },
+          signingCalls: this.signingCalls,
+        };
+      } catch (err) {
+        log('DELIVERY_CHECK_FAILED', { detail: String(err.message) });
+        await this.auditOutcome({ purchase, decision, receipt, state: 'FAILED' });
+        return {
+          verdict: 'APPROVE',
+          state: 'FAILED',
+          decision,
+          receipt,
+          delivery: { ok: false, reason: 'DELIVERY_CHECK_FAILED', detail: String(err.message) },
+          signingCalls: this.signingCalls,
+        };
+      }
+    }
+    await this.auditOutcome({ purchase, decision, receipt, state: 'VERIFIED' });
     return { verdict: 'APPROVE', state: 'VERIFIED', decision, receipt, signingCalls: this.signingCalls };
   }
 

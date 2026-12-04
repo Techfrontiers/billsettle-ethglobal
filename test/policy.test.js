@@ -103,6 +103,19 @@ test('T11: owner feedback cannot override the 0.05 hard limit', () => {
   assert.ok(d.reasons.includes('OVER_LIMIT'));
 });
 
+test('English descriptions work too: gold approves, crude oil refuses', () => {
+  const gold = purchase();
+  gold.goodsDescription = 'Gold price report for Dec 4, 2026';
+  const dGold = evaluate(gold, ctx());
+  assert.equal(dGold.verdict, 'APPROVE');
+
+  const oil = purchase();
+  oil.goodsDescription = 'Crude oil price report for Dec 4, 2026';
+  const dOil = evaluate(oil, ctx());
+  assert.equal(dOil.verdict, 'REJECT');
+  assert.ok(dOil.reasons.includes('GOODS_MISMATCH'));
+});
+
 test('T13-engine: a reservation counts against the daily budget', () => {
   const p = purchase();
   p.priceHbar = 0.05;

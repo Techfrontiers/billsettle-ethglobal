@@ -60,12 +60,13 @@ log as the basis of the Day 3 HCS audit trail; VERIFIED only on a real receipt
 - `src/decision/explain.js` — DeepSeek explainer with policy-text fallback.
 - `src/server.js` — runs the 3 mock scenarios.
 
-## 3. Required Day 1 tests (24, mock only)
+## 3. Required Day 1 tests (25, mock only)
 
-Policy Engine (8): over-limit reject; daily-limit hold; unknown seller
+Policy Engine (9): over-limit reject; daily-limit hold; unknown seller
 reject; invalid purchase reject; 5× price anomaly hold; wallet-change
 reject; feedback cannot override the hard limit; reservation counts
-against the daily budget.
+against the daily budget; English descriptions (gold approves, crude oil
+refuses).
 
 Agent Loop (8): normal purchase approves end-to-end; duplicate is an
 idempotent no-op; previously approved pattern may approve again; wallet

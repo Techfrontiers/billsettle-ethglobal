@@ -186,11 +186,13 @@ export function evaluate(purchase, context = {}) {
 
 // The goods description must name the ordered item. A gold order offered a
 // "crude oil" report is a mismatch even when the goodsType field says gold.
+// Descriptions may be Thai or English — both must be understood, or a real
+// English seller on Day 2 would be refused for the wrong reason.
 function goodsMatchDescription(orderedGoodsType, description) {
   const text = description.toLowerCase();
   if (orderedGoodsType === 'gold-price-report') {
     if (text.includes('น้ำมันดิบ') || text.includes('crude') || text.includes('oil')) return false;
-    return text.includes('ทอง');
+    return text.includes('ทอง') || text.includes('gold');
   }
   return true;
 }

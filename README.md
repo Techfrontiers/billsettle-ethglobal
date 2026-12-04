@@ -4,7 +4,7 @@
 
 Built from scratch for [ETHGlobal Agentic Markets 2026](https://ethglobal.com/events/agenticmarkets) (solo, Start from Scratch). Target prize: Hedera **Smartest DeFi Agent** ($7,000).
 
-> Status: Day 1 structure complete (Dec 4) — Agent Loop + Policy Engine + Signing boundary + mock sellers + 24 tests, mock mode only. Hacking opened Dec 4, 2026; submission due Dec 7, 2026 00:00 Bangkok.
+> Status: Day 1 structure complete (Dec 4) — Agent Loop + Policy Engine + Signing boundary + mock sellers + 25 tests, mock mode only. Hacking opened Dec 4, 2026; submission due Dec 7, 2026 00:00 Bangkok.
 
 ## The idea
 
@@ -67,7 +67,7 @@ Hedera testnet (single chain, no cross-chain routing — a 3-day build is not th
 npm install
 cp .env.example .env   # fill in HEDERA_OPERATOR_KEY from the key file on your machine (Day 2)
 npm start              # runs the 3 mock scenarios (Day 1)
-npm test               # 24 tests, mock only, no chain
+npm test               # 25 tests, mock only, no chain
 ```
 
 Requires Node.js 22+. Environment variables are loaded with Node's built-in `--env-file` (no dotenv dependency).

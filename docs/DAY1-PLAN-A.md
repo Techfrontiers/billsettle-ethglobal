@@ -54,13 +54,13 @@ log as the basis of the Day 3 HCS audit trail; VERIFIED only on a real receipt
 - `src/seller/mock.js` — mock sellers and the 3 demo offers.
 - `src/signing/service.js` — one-time authorizations, refusal behaviour.
   No key loaded on Day 1.
-- `src/chain/pay.js` — Day 2 interface (throws on Day 1).
+- `src/chain/pay.js` — real payment module (written Dec 4, closing Work 1): builds the exact approved transfer, submits via the Signing Service's client, waits for the receipt, then verifies the transaction RECORD (right wallet, right amount, right direction). Live run is Day 2 — it has never submitted anything yet.
 - `src/audit/log.js` + `src/audit/hcs.js` — JSONL decision log; HCS publish
   interface for Day 3.
 - `src/decision/explain.js` — DeepSeek explainer with policy-text fallback.
 - `src/server.js` — runs the 3 mock scenarios.
 
-## 3. Required Day 1 tests (25, mock only)
+## 3. Required Day 1 tests (32: 25 mock + 7 chain build-only)
 
 Policy Engine (9): over-limit reject; daily-limit hold; unknown seller
 reject; invalid purchase reject; 5× price anomaly hold; wallet-change

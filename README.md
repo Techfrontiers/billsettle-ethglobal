@@ -4,7 +4,7 @@
 
 Built from scratch for [ETHGlobal Agentic Markets 2026](https://ethglobal.com/events/agenticmarkets) (solo, Start from Scratch). Target prize: Hedera **Smartest DeFi Agent** ($7,000).
 
-> Status: Day 1 structure complete (Dec 4) — Agent Loop + Policy Engine + Signing boundary + mock sellers + 25 tests, mock mode only. Hacking opened Dec 4, 2026; submission due Dec 7, 2026 00:00 Bangkok.
+> Status: Day 1 structure complete (Dec 4) — Agent Loop + Policy Engine + Signing boundary + mock sellers + 25 mock tests. Real payment module (`src/chain/pay.js`) written Dec 4, verified build-only (7 chain tests, no key, no network) — live run pending Day 2 (needs the operator key on the box). Hacking opened Dec 4, 2026; submission due Dec 7, 2026 00:00 Bangkok.
 
 ## The idea
 
@@ -67,7 +67,7 @@ Hedera testnet (single chain, no cross-chain routing — a 3-day build is not th
 npm install
 cp .env.example .env   # fill in HEDERA_OPERATOR_KEY from the key file on your machine (Day 2)
 npm start              # runs the 3 mock scenarios (Day 1)
-npm test               # 25 tests, mock only, no chain
+npm test               # 32 tests: 25 mock + 7 chain (build-only, no key, no network)
 ```
 
 Requires Node.js 22+. Environment variables are loaded with Node's built-in `--env-file` (no dotenv dependency).
@@ -83,7 +83,7 @@ src/
   seller/registry.js   # Allowlist: trusted sellers + verified wallets + baselines
   seller/mock.js       # Mock seller agents + the 3 demo offers (Day 1)
   signing/service.js   # Signing Service: one-time auth, refusal behaviour (Day 1 mock, Day 2 live)
-  chain/pay.js         # On-chain HBAR payment + receipt verification (Day 2)
+  chain/pay.js         # Real HBAR transfer + record verification (written Dec 4, live run Day 2)
   audit/log.js         # Append-only JSONL decision log
   audit/hcs.js         # Decision audit trail on HCS (Day 3)
   decision/explain.js  # LLM explainer (DeepSeek v4-flash), fallback to policy text

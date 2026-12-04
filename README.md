@@ -77,7 +77,7 @@ Hedera testnet (single chain, no cross-chain routing — a 3-day build is not th
 
 ```bash
 npm install
-npm test               # 47 tests: 32 Day 1 + 15 Day 2 (signing server + seller endpoint, no key, no network)
+npm test               # 55 tests, all passing — policy 9, loop 9, signing 5, scenarios 3, chain 8, signing-server 9, seller-endpoint 6, hcs 6 (no key, no network)
 ```
 
 Requires Node.js 22+. No `.env` file is used anymore: the Signing Service
@@ -126,8 +126,9 @@ npm run start:mock     # Day 1 in-process mock mode (no services needed)
 In mock mode the Signing Service returns a mock receipt (`mock: true`).
 In live mode (systemd unit, `BILLSETTLE_MODE=live`) `/sign` submits a
 real Hedera testnet transfer and returns the verified receipt with txId
-and HashScan link. The live payment test is a separate step — no live
-transaction has been submitted yet.
+and HashScan link. Live payment verified Dec 4, 2026 — S1 paid a real
+0.01 HBAR (tx `0.0.11628718@1796359123.253169082`, HCS audit seq 4);
+see Live demo above.
 
 ## HCS audit trail
 
@@ -144,7 +145,7 @@ the purchase outcome. In mock mode the audit is recorded locally only.
 
 ```
 src/
-  server.js            # entrypoint — runs the mock demo scenarios
+  server.js            # entrypoint — runs the live demo (mock with --mock)
   config.js            # demo parameters: limits, risk bands, timezone
   agent/loop.js        # Agent Loop: receive → analyse → decide → execute → verify
   policy/engine.js     # Policy Engine: hard rules + adaptive rules + risk score
@@ -165,11 +166,11 @@ src/
 deploy/systemd/        # billsettle-signer + two seller units (installed by scripts/setup-day2.sh)
 scripts/setup-day2.sh  # box setup: OS users + .secrets + HMAC secret + systemd units
 test/
-  policy.test.js       # Policy Engine rules (8 tests)
-  loop.test.js         # Agent Loop, idempotency, owner approval, persistence (8 tests)
+  policy.test.js       # Policy Engine rules (9 tests)
+  loop.test.js         # Agent Loop, idempotency, owner approval, persistence (9 tests)
   signing.test.js      # Signing refusals (5 tests)
   scenarios.test.js    # End-to-end mock scenarios S1/S2/S3 (3 tests)
-  chain.test.js        # Real payment module, build-only (7 tests)
+  chain.test.js        # Real payment module + record verification (8 tests)
   signing-server.test.js # Signing over real HTTP: HMAC, replay, one-time auth, live-no-key (9 tests)
   seller-endpoint.test.js # Seller over real HTTP: offers, variants, end-to-end (6 tests)
   hcs.test.js          # HCS audit: message format, topic file, /audit endpoint, loop audit (6 tests)
@@ -186,8 +187,8 @@ DAY1-PLAN-v2.md        # superseded bill-pay plan (kept for history)
 | Day | Work | Outcome |
 | --- | --- | --- |
 | Day 1 (Dec 4) | Agent Loop + Policy Engine (buyer agent) | It can decide |
-| Day 2 (Dec 4) | Separate Signing Service + HMAC + real seller endpoints | It can buy for real (live payment test pending) |
-| Day 3 (Dec 6) | 3 scenarios + HCS audit + demo video | Demo ready to present |
+| Day 2 (Dec 4) | Separate Signing Service + HMAC + real seller endpoints | It can buy for real — live payment verified (0.01 HBAR, tx 0.0.11628718@1796359123.253169082) |
+| Day 3 (Dec 6) | Demo video + submit (scenarios + HCS audit already verified live Dec 4) | Demo ready to present |
 
 ## Pivot note (Dec 4)
 
@@ -196,7 +197,7 @@ This repo started as a bill-payment agent (pay a shop's bills in stablecoin). On
 ## Definition of done
 
 - [x] Agent finds a seller and decides from the offer + policy (Day 2: real HTTP seller endpoint + Policy Engine)
-- [ ] Real on-chain HBAR payment to a seller wallet on testnet (wired, live test pending)
-- [ ] Bad offer refused with zero transactions
-- [ ] Wrong-goods trap refused with zero transactions
-- [ ] Transaction hash + audit trail, verifiable afterwards
+- [x] Real on-chain HBAR payment to a seller wallet on testnet — S1 paid 0.01 HBAR to DataHub (0.0.1001), tx 0.0.11628718@1796359123.253169082, receipt VERIFIED
+- [x] Bad offer refused with zero transactions — S2 (QuickData 0.08 HBAR) BLOCKED, 0.0.1002 balance unchanged, HCS seq 5
+- [x] Wrong-goods trap refused with zero transactions — S3 (GOODS_MISMATCH) BLOCKED, no 0.03 HBAR transfer, HCS seq 6
+- [x] Transaction hash + audit trail, verifiable afterwards — HashScan tx + HCS topic 0.0.11723178 seq 4–6

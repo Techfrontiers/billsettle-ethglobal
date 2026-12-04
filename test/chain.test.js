@@ -46,6 +46,23 @@ test('verifyRecord passes on an exact record', () => {
   );
 });
 
+test('verifyRecord passes on a real record (operator net includes the fee)', () => {
+  // Real testnet record (diag 2026-12-04): seller got exactly 0.01 HBAR,
+  // operator net is -(principal + fee), fee account got the fee.
+  const record = {
+    receipt: { status: Status.Success },
+    transfers: [
+      { accountId: AccountId.fromString('0.0.802'), amount: Hbar.fromTinybars(200643) },
+      { accountId: AccountId.fromString(SELLER), amount: Hbar.fromTinybars(1000000) },
+      { accountId: AccountId.fromString(OPERATOR), amount: Hbar.fromTinybars(-1200643) },
+    ],
+  };
+  assert.equal(
+    verifyRecord({ record, operatorId: OPERATOR, sellerWallet: SELLER, amountHbar: 0.01 }),
+    true,
+  );
+});
+
 test('verifyRecord throws on a wrong amount or wrong seller', () => {
   assert.throws(
     () => verifyRecord({ record: fakeRecord({ sellerAmount: 900000 }), operatorId: OPERATOR, sellerWallet: SELLER, amountHbar: 0.01 }),

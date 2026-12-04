@@ -47,6 +47,14 @@ export function verifyRecord({ record, operatorId, sellerWallet, amountHbar }) {
   if (String(record.receipt.status) !== String(Status.Success)) {
     throw new Error(`PAY_RECEIPT_${record.receipt.status}`);
   }
+  // The record's transfer list is the NET movement per account, and the
+  // operator also pays the transaction fee out of the same account — so
+  // the operator's entry is -(principal + fee), never exactly -principal.
+  // (Real record: operator -1,200,643 = 1,000,000 principal + 200,643 fee;
+  // seller +1,000,000 exactly; fee account +200,643.) The seller pays no
+  // fee, so its entry must be exactly +principal. Verify: receipt SUCCESS,
+  // seller got exactly the approved amount, and the operator paid at least
+  // the principal (the rest is the network fee).
   const tinybars = Math.round(amountHbar * 100_000_000);
   const transfers = record.transfers || [];
   const find = (accountId) =>
@@ -57,8 +65,8 @@ export function verifyRecord({ record, operatorId, sellerWallet, amountHbar }) {
     t && t.amount && typeof t.amount.toTinybars === 'function'
       ? Number(t.amount.toTinybars().toString())
       : Number(t && t.amount);
-  if (!out || amountOf(out) !== -tinybars) throw new Error('PAY_RECORD_OPERATOR_MISMATCH');
   if (!into || amountOf(into) !== tinybars) throw new Error('PAY_RECORD_SELLER_MISMATCH');
+  if (!out || amountOf(out) > -tinybars) throw new Error('PAY_RECORD_OPERATOR_MISMATCH');
   return true;
 }
 

@@ -44,6 +44,7 @@ import { executePayment } from '../chain/pay.js';
 import { HcsAudit } from '../audit/hcs.js';
 import {
   OPERATOR_ACCOUNT_ID,
+  OPERATOR_EVM_ADDRESS,
   SIGNING_PORT,
   KEY_FILE,
   HMAC_SECRET_FILE,
@@ -51,9 +52,13 @@ import {
 } from '../config.js';
 
 // Build a Hedera client from the key file, lazily, at sign time.
-// Tries the SDK's default parse, then ECDSA, then ED25519, so the key
-// type does not have to be known in advance. Returns { ok, client } or
-// { ok: false, code } — never throws the key out in an error message.
+// Tries ECDSA first and verifies it against the operator account's EVM
+// address, then ED25519. NEVER use bare PrivateKey.fromString() on a raw
+// 64-hex string: in this SDK version it defaults to ED25519, "succeeds",
+// and yields the WRONG key for an ECDSA operator account, so every
+// signature fails with INVALID_SIGNATURE (that is what broke the first
+// live demo run). A key that parses as ECDSA but whose EVM address does
+// not match the operator account is refused outright.
 async function buildClient(keyFile) {
   const loaded = loadOperatorKey(keyFile);
   if (!loaded.ok) {
@@ -61,22 +66,21 @@ async function buildClient(keyFile) {
   }
   const { Client, PrivateKey } = await import('@hashgraph/sdk');
   let privateKey;
-  const attempts = [
-    () => PrivateKey.fromString(loaded.keyHex),
-    () => PrivateKey.fromStringECDSA(loaded.keyHex),
-    () => PrivateKey.fromStringED25519(loaded.keyHex),
-  ];
-  let lastErr = null;
-  for (const attempt of attempts) {
-    try {
-      privateKey = attempt();
-      break;
-    } catch (err) {
-      lastErr = err;
+  try {
+    const ecdsa = PrivateKey.fromStringECDSA(loaded.keyHex);
+    const evm = '0x' + ecdsa.publicKey.toEvmAddress().toLowerCase();
+    if (evm === OPERATOR_EVM_ADDRESS.toLowerCase()) {
+      privateKey = ecdsa;
+    } else {
+      return { ok: false, code: 'KEY_INVALID', detail: 'operator key does not match the operator account (EVM address mismatch)' };
     }
-  }
-  if (!privateKey) {
-    return { ok: false, code: 'KEY_INVALID', detail: `key file parses as neither ECDSA nor ED25519: ${lastErr ? lastErr.message : 'unknown'}` };
+  } catch (err) {
+    // Not usable as ECDSA — try ED25519 (accounts without an EVM address).
+    try {
+      privateKey = PrivateKey.fromStringED25519(loaded.keyHex);
+    } catch (err2) {
+      return { ok: false, code: 'KEY_INVALID', detail: `key file parses as neither ECDSA nor ED25519: ${err2 ? err2.message : 'unknown'}` };
+    }
   }
   const client = Client.forTestnet().setOperator(OPERATOR_ACCOUNT_ID, privateKey);
   return { ok: true, client };

@@ -4,7 +4,17 @@
 
 Built from scratch for [ETHGlobal Agentic Markets 2026](https://ethglobal.com/events/agenticmarkets) (solo, Start from Scratch). Target prize: Hedera **Smartest DeFi Agent** ($7,000).
 
-> Status: Day 2 complete (Dec 4) — Signing Service is a real separate process (own OS user `billsettle-signer`, HMAC-signed requests, one-time auth) + real seller agents over HTTP (DataHub on 28082, QuickData on 28083) + HCS audit trail wired to topic `0.0.11723178` (every decision + payment proof published via the Signing Service) + 54 tests. Live testnet payment is wired and waiting on the operator key file (see below); no live transaction has been submitted yet. Hacking opened Dec 4, 2026; submission due Dec 7, 2026 00:00 Bangkok.
+> Status: **LIVE on Hedera testnet (Dec 4)** — the agent paid a real 0.01 HBAR and verified the receipt + the delivered goods (see Live demo below). Day 2 complete: Signing Service is a real separate process (own OS user `billsettle-signer`, HMAC-signed requests, one-time auth) + real seller agents over HTTP (DataHub on 28082, QuickData on 28083) + HCS audit trail on topic `0.0.11723178` (every decision + payment proof published) + 55 tests. Hacking opened Dec 4, 2026; submission due Dec 7, 2026 00:00 Bangkok.
+
+## Live demo — verified Dec 4, 2026 (Hedera testnet)
+
+Run `node src/server.js` (live mode; the Signing Service must be up). Real money, real receipts — no mocks.
+
+- **S1 DataHub 0.01 HBAR → APPROVE / VERIFIED.** Paid 0.01 HBAR to DataHub (`0.0.1001`), receipt verified against the on-chain record, delivery verified (gold-price-report, 2026-12-04). Tx: `0.0.11628718@1796359123.253169082` — [HashScan](https://hashscan.io/testnet/transaction/0.0.11628718@1796359123.253169082). HCS audit seq 4.
+- **S2 QuickData 0.08 HBAR → REJECT / BLOCKED** (OVER_LIMIT, NOT_IN_ALLOWLIST, STALE_GOODS). Zero transactions. HCS audit seq 5.
+- **S3 DataHub 0.03 HBAR → REJECT / BLOCKED** (GOODS_MISMATCH). Zero transactions. HCS audit seq 6.
+
+HCS audit topic: `0.0.11723178` (6 messages: the failed first live attempt + this verified run). Operator account: `0.0.11628718`. Tests: **55/55 pass**.
 
 ## The idea
 
